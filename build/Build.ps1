@@ -8,6 +8,9 @@
 
     exe のコンパイルには Windows に同梱されている csc.exe を使うため、
     .NET SDK などを別途入れる必要はありません。
+
+    電子署名は、GitHub Actions の signing 環境で署名の道具がそろっているとき
+    (.github\scripts\signing-setup.ps1 の実行後) だけ付けます。手元でのビルドは署名なしです。
 .PARAMETER Version
     付けない場合は app\lib\Core.ps1 に書かれているバージョンを使います。
 .PARAMETER Repo
@@ -29,6 +32,10 @@ $dist  = Join-Path $root 'dist'
 $obj   = Join-Path $root 'obj'
 $stage = Join-Path $dist 'stage\PCTuneUp'
 
+# 署名の道具があるか。signing-setup.ps1 が環境変数で渡してくる
+$signing = [bool]$env:SIGNTOOL
+$signScript = Join-Path $root '.github\scripts\sign-files.ps1'
+
 function Step { param([string]$Message) Write-Host "==> $Message" -ForegroundColor Cyan }
 
 function Write-UpdateChannel {
@@ -43,6 +50,8 @@ function Write-UpdateChannel {
         Repo    = $Repo
         Version = $Version
         Kind    = $Kind
+        # true の版は、署名の無い更新を受け付けない
+        Signed  = $signing
         Built   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
     $path = Join-Path $stage 'update-channel.json'
@@ -141,13 +150,27 @@ if ($LASTEXITCODE -ne 0) { throw "csc.exe が失敗しました (終了コード
 if (-not (Test-Path -LiteralPath $exe)) { throw 'PCTuneUp.exe が生成されませんでした' }
 Step "できました: $exe"
 
-# ---- 6. portable zip ------------------------------------------------------
+# ---- 6. 本体に署名 ---------------------------------------------------------
+# exe だけでなく、実際の処理をしている .ps1 にも付ける。スクリプトの改ざんを検出でき、
+# 署名の無いスクリプトを制限している環境でも動かせるようにするため。
+# 署名の後にファイルを書き換えると署名が無効になるので、この後で触ってよいのは
+# 署名を付けられない update-channel.json だけ。
+if ($signing) {
+    Step '本体に署名しています'
+    $toSign = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll', '.ps1' } |
+        ForEach-Object { $_.FullName })
+    & $signScript @toSign
+} else {
+    Step '署名の道具が無いため、署名なしで作ります'
+}
+
+# ---- 7. portable zip ------------------------------------------------------
 Step 'portable zip を作っています'
 $zip = Join-Path $dist "PCTuneUp-$Version-portable.zip"
 Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
 Step "できました: $zip"
 
-# ---- 7. インストーラー ----------------------------------------------------
+# ---- 8. インストーラー ----------------------------------------------------
 if ($SkipInstaller) {
     Step 'インストーラーは -SkipInstaller によりスキップしました'
 } else {
@@ -165,16 +188,24 @@ if ($SkipInstaller) {
         Step 'インストーラーをビルドしています'
         # インストーラーで入れた版は、更新もインストーラーで行える
         Write-UpdateChannel -Kind 'setup'
-        & $iscc "/DAppVersion=$Version" "/DStageDir=$stage" "/DOutputDir=$dist" "/DRepoRoot=$root" (Join-Path $root 'packaging\PCTuneUp.iss')
+        # インストーラーとアンインストーラーへの署名は、Inno Setup がビルドの途中で行う
+        $signArgs = @()
+        if ($signing) {
+            if (-not $env:ISCC_SIGN) { throw 'ISCC_SIGN がありません。signing-setup.ps1 を実行してください' }
+            $signArgs = @($env:ISCC_SIGN, '/DSignToolName=artifactsign')
+        }
+        & $iscc @signArgs "/DAppVersion=$Version" "/DStageDir=$stage" "/DOutputDir=$dist" "/DRepoRoot=$root" (Join-Path $root 'packaging\PCTuneUp.iss')
         if ($LASTEXITCODE -ne 0) { throw "ISCC.exe が失敗しました (終了コード $LASTEXITCODE)" }
+        if ($signing) { & $signScript -VerifyOnly (Join-Path $dist "PCTuneUp-$Version-setup.exe") }
     } else {
         Write-Warning 'Inno Setup が無いためインストーラーは作れませんでした。portable zip だけ出来ています。'
         Write-Warning 'https://jrsoftware.org/isdl.php から入れるか、-SkipInstaller を付けてこの警告を消してください。'
     }
 }
 
-# ---- 8. チェックサム ------------------------------------------------------
+# ---- 9. チェックサム ------------------------------------------------------
 # 本体の更新機能が、ダウンロードしたファイルの破損・取り違えを検出するのに使う。
+# 署名するとファイルの中身が変わるので、必ずすべての署名が終わってから作ること。
 Step 'SHA256SUMS.txt を作っています'
 $artifacts = @(Get-ChildItem -LiteralPath $dist -File | Where-Object { $_.Extension -in '.exe', '.zip' } | Sort-Object Name)
 $lines = foreach ($a in $artifacts) {

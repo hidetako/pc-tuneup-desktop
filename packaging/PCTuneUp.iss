@@ -18,6 +18,7 @@
 #define AppName "PC TuneUp"
 #define AppPublisher "hidetako"
 #define AppURL "https://github.com/hidetako/pc-tuneup"
+#define ReleasesURL "https://github.com/hidetako/pc-tuneup-desktop/releases"
 #define AppExe "PCTuneUp.exe"
 
 [Setup]
@@ -29,7 +30,7 @@ AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}/issues
-AppUpdatesURL={#AppURL}/releases
+AppUpdatesURL={#ReleasesURL}
 VersionInfoVersion={#AppVersion}
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
@@ -54,6 +55,12 @@ ArchitecturesInstallIn64BitMode=x64
 MinVersion=10.0.17763
 DisableProgramGroupPage=yes
 LicenseFile={#RepoRoot}\LICENSE
+; 署名の道具があるとき (GitHub Actions の signing 環境) だけ Build.ps1 が SignToolName を渡す。
+; SignedUninstaller が無いと、アンインストーラー (unins000.exe) だけ署名なしになる
+#ifdef SignToolName
+SignTool={#SignToolName}
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
@@ -62,6 +69,12 @@ Name: "english";  MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "weeklytask";  Description: "毎週の自動メンテナンスを登録する (毎週土曜 10:00、低リスクの問題だけを自動修復)"; Flags: unchecked
+
+[InstallDelete]
+; 上書き更新では、新しい版で無くなったファイルが残る。本体は lib の Checks.*.ps1 を
+; すべて読み込むので、古いファイルが残ると同じ項目が二重に登録されて起動できなくなる
+Type: files; Name: "{app}\lib\*.ps1"
+Type: files; Name: "{app}\gui\*"
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
