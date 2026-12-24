@@ -1,10 +1,14 @@
 name: build
 
-# リリースの出し方は 3 通り。どれも同じビルドを通る。
-#   1. Actions タブの Run workflow で version を入力する (タグと Release をここで作る)
-#   2. GitHub の Releases 画面で新しいタグを付けて公開する (ビルドして、その Release に添付する)
-#   3. 手元からタグ (v1.2.0 など) を push する (Release を作って添付する)
-# version を空のまま手動実行した場合と pull request では、ビルドの確認だけ行い公開しない。
+# リリースの出し方は 3 通り。どれも同じビルドと確認を通る。
+#   1. Actions タブの Run workflow で version を入力する
+#   2. 手元からタグ (v1.2.0 など) を push する
+#      → 1 と 2 は「下書き」の Release を作る。内容を確かめてから Releases 画面で公開する
+#   3. GitHub の Releases 画面で新しいタグを付けて公開する (ビルドして、その Release に添付する)
+# version を空のまま手動実行した場合と pull request では、ビルドの確認だけ行い Release を作らない。
+#
+# 発行元の電子署名は pull request 以外で付ける。pull request は確認前のコードなので、
+# signing 環境に入れず、署名もしない。
 on:
   push:
     tags: ['v*']
@@ -12,15 +16,71 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '公開するバージョン (例 1.2.0)。空ならビルドの確認だけで、公開しません'
+        description: '下書きを作るバージョン (例 1.2.0)。空なら署名とビルドの確認だけ行います'
         required: false
         type: string
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # 下書きを公開するとタグができ、それがもう一度このワークフローを起動する。
+  # 確認済みのファイルが既に付いている版は、作り直さない。
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          version=''; build=true
+          case "$GITHUB_REF" in
+            refs/tags/v*) version="${GITHUB_REF_NAME#v}" ;;
+            *) version="$(echo "$INPUT_VERSION" | tr -d '[:space:]')"; version="${version#[vV]}" ;;
+          esac
+          if [ -n "$version" ]; then
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::バージョンは 1.2.0 のように 3 つの数字で指定してください: '$version'"; exit 1
+            fi
+            if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+              echo "::error::公開用のビルドは $DEFAULT_BRANCH から実行してください (いまは $GITHUB_REF_NAME)"; exit 1
+            fi
+            assets="$(gh api "repos/$GH_REPO/releases/tags/v$version" --jq '.assets | length' 2>/dev/null || true)"
+            if [[ "$assets" =~ ^[0-9]+$ ]] && [ "$assets" -gt 0 ]; then
+              if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+                echo "::error::v$version は既に公開されています。別のバージョン番号を指定してください"; exit 1
+              fi
+              echo "v$version には配布物が付いているので、作り直しません"; build=false
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       contents: write
+      id-token: write   # 署名用の Azure ログイン (OIDC)
+    # 署名できるのは signing 環境だけ。pull request は signing 環境に入れない
+    environment: ${{ github.event_name != 'pull_request' && 'signing' || '' }}
+    env:
+      DO_SIGN: ${{ github.event_name != 'pull_request' }}
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - name: チェックアウト (本体 submodule も含む)
         uses: actions/checkout@v4
@@ -31,69 +91,41 @@ jobs:
         shell: powershell
         run: .\app\tests\Invoke-Tests.ps1
 
-      - name: Inno Setup を入れる
-        run: choco install innosetup -y --no-progress
-
-      - name: ビルド
-        id: build
+      - name: Inno Setup を用意する
         shell: pwsh
-        env:
-          # 入力値はスクリプトに直接埋め込まず、環境変数で受け取る
-          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") { Write-Host 'Inno Setup は導入済みです'; exit 0 }
+          choco install innosetup -y --no-progress
+
+      # ---- 発行元の署名 (Azure Artifact Signing) ----
+      - uses: actions/setup-dotnet@v4
+        if: env.DO_SIGN == 'true'
+        with:
+          dotnet-version: "10.0.x"
+      - name: Azure にログイン(署名用)
+        if: env.DO_SIGN == 'true'
+        uses: azure/login@v2
+        with:
+          # どれも登録の番号で、鍵ではない。ログインできるのは、このリポジトリの signing 環境からだけ
+          client-id: 7d21baee-e240-4f02-9100-036b0955a037
+          tenant-id: 22bc728f-532a-4e97-bd16-5c05de6ebdeb
+          subscription-id: 9c006eb8-16ad-45bd-94d2-290ef794c654
+      - name: 署名の道具をそろえる
+        if: env.DO_SIGN == 'true'
+        shell: pwsh
+        run: ./.github/scripts/signing-setup.ps1
+
+      # 以下、日本語を含む run: に shell: powershell (5.1) は使えない。BOM 無し UTF-8 の一時ファイルを
+      # 5.1 が ANSI コードページで読み、文字化けして構文エラーになるため。5.1 での確認は「本体のテスト」が担う。
+      - name: ビルド
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = $null
-          $publish = $false
-          if ($env:GITHUB_REF -like 'refs/tags/v*') {
-            $version = $env:GITHUB_REF_NAME -replace '^v', ''
-            $publish = $true
-          } elseif ($env:INPUT_VERSION) {
-            $version = $env:INPUT_VERSION.Trim() -replace '^[vV]', ''
-            $publish = $true
-          }
-          if ($version -and $version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
-            throw "バージョンは 1.2.0 のように 3 つの数字で指定してください: '$version'"
-          }
-          if ($version) { .\build\Build.ps1 -Version $version } else { .\build\Build.ps1 }
-          "version=$version" >> $env:GITHUB_OUTPUT
-          "publish=$($publish.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if ($env:VERSION) { .\build\Build.ps1 -Version $env:VERSION } else { .\build\Build.ps1 }
 
       - name: 配布物の確認
-        # shell: powershell (5.1) は不可。run: の中身は BOM 無し UTF-8 の一時 .ps1 として
-        # 書き出されるが、5.1 はそれを ANSI コードページで読むため日本語が化けて構文エラーになる。
-        # pwsh (7) は BOM 無し UTF-8 を正しく読む。5.1 での動作確認は「本体のテスト」が担う。
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # 配布物に入る本体そのものを読み込み、ビルドが埋め込んだ update-channel.json を
-          # 本体の読み取り関数で実際に解釈できるか見る
-          . .\dist\stage\PCTuneUp\lib\Core.ps1
-          $staged = Get-UpdateChannel -Path 'dist\stage\PCTuneUp\update-channel.json'
-          if (-not $staged) { throw 'update-channel.json を読み取れません' }
-          if ($staged.Kind -ne 'setup') { throw "インストーラー用の Kind が setup ではありません: $($staged.Kind)" }
-          if (-not $staged.Repo) { throw 'update-channel.json に Repo がありません' }
-          Write-Host "更新の確認先: $($staged.Repo) / Kind=$($staged.Kind) / Version=$($staged.Version)"
-
-          # 本体が名乗るバージョンと配布物のバージョンが一致していること。
-          # ずれていると、更新した後も「新しいバージョンがあります」と出続ける。
-          if ($Global:PCTuneUp.Version -ne $staged.Version) {
-            throw "本体のバージョン ($($Global:PCTuneUp.Version)) が配布物 ($($staged.Version)) と一致しません"
-          }
-          $setup = Get-Item dist\*-setup.exe
-          if ($setup.Name -ne "PCTuneUp-$($staged.Version)-setup.exe") { throw "インストーラーの名前が想定と違います: $($setup.Name)" }
-          Write-Host "本体のバージョン: $($Global:PCTuneUp.Version)"
-
-          # 5.1 では必要、7 では既に読み込まれている
-          try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop } catch { }
-          $zip = (Get-Item dist\*-portable.zip).FullName
-          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
-          try { $entries = @($archive.Entries | ForEach-Object { $_.FullName }) } finally { $archive.Dispose() }
-          if ($entries -notcontains 'PCTuneUp/update-channel.json') { throw 'zip に update-channel.json が入っていません' }
-
-          $sums = @(Get-Content dist\SHA256SUMS.txt | Where-Object { $_ -match '\S' })
-          $files = @(Get-ChildItem dist -File | Where-Object { $_.Extension -in '.exe', '.zip' })
-          if ($sums.Count -ne $files.Count) { throw "SHA256SUMS.txt の行数が合いません ($($sums.Count) 行 / 配布物 $($files.Count) 件)" }
-          $sums | ForEach-Object { Write-Host "  $_" }
+        run: .\build\Test-Dist.ps1 -RequireSigned:($env:DO_SIGN -eq 'true') -SummaryPath $env:GITHUB_STEP_SUMMARY
 
       - name: 成果物を保存
         uses: actions/upload-artifact@v4
@@ -105,39 +137,59 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Release を公開
-        if: steps.build.outputs.publish == 'true'
+      - name: インストール・更新・起動・アンインストールの確認
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          # 公開中の最新版からの更新を試す。まだ何も公開していなければ、新規インストールだけ確かめる
+          $previous = $null
+          gh release download --pattern '*-setup.exe' --dir obj\previous
+          if ($LASTEXITCODE -eq 0) { $previous = (Get-Item obj\previous\*-setup.exe | Select-Object -First 1).FullName }
+          .\build\Test-Installer.ps1 -Setup (Get-Item dist\*-setup.exe).FullName -PreviousSetup $previous -RequireSigned:($env:DO_SIGN -eq 'true')
+
+      - name: Release に載せる
+        if: env.VERSION != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           # 「無い」ことを終了コードで確かめる呼び出しがあるので、非ゼロ終了を例外にしない
           $PSNativeCommandUseErrorActionPreference = $false
           $tag = "v$env:VERSION"
-          # SHA256SUMS.txt も添付する。アプリの更新機能がこれで整合性を確かめる。
+          # 公開の直前に、署名とチェックサムをもう一度確かめる。正しくなければここで止まる
+          .\build\Test-Dist.ps1 -RequireSigned
+          # SHA256SUMS.txt も添付する。アプリの更新機能がこれで整合性を確かめる
           $files = @(
             (Get-Item dist\*-setup.exe).FullName
             (Get-Item dist\*-portable.zip).FullName
             (Get-Item dist\SHA256SUMS.txt).FullName
           )
 
-          gh release view $tag 2>$null | Out-Null
-          $exists = ($LASTEXITCODE -eq 0)
+          $json = gh release view $tag --json isDraft,assets 2>$null
+          $release = $null
+          if ($LASTEXITCODE -eq 0) { $release = $json | ConvertFrom-Json }
 
-          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            # 公開済みのファイルを黙って差し替えない。利用者の手元にある版と中身が食い違ってしまう。
-            if ($exists) { throw "$tag は既に公開されています。別のバージョン番号を指定してください。" }
-            git ls-remote --exit-code --tags origin "refs/tags/$tag" | Out-Null
-            if ($LASTEXITCODE -eq 0) { throw "タグ $tag は既にあります。別のバージョン番号を指定してください。" }
-            # タグはここで、いまビルドしたコミットに付く
-            gh release create $tag @files --title $tag --generate-notes --target $env:GITHUB_SHA
-          } elseif ($exists) {
-            # Releases 画面から先に Release を作った場合は、そこへ添付する
-            gh release upload $tag @files --clobber
-          } else {
-            gh release create $tag @files --title $tag --generate-notes
+          if ($release -and @($release.assets).Count -gt 0) {
+            # 付いているファイルを黙って差し替えない。確認した中身と食い違ってしまう
+            if ($release.isDraft) { throw "$tag の下書きが既にあります。作り直す場合は、Releases 画面でその下書きを削除してから実行してください" }
+            throw "$tag は既に公開されています。別のバージョン番号を指定してください"
           }
-          if ($LASTEXITCODE -ne 0) { throw "Release の公開に失敗しました (終了コード $LASTEXITCODE)" }
-          Write-Host "公開しました: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/tag/$tag"
+          if ($release) {
+            # Releases 画面から先に Release を作った場合は、そこへ添付する
+            gh release upload $tag @files
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            git ls-remote --exit-code --tags origin "refs/tags/$tag" | Out-Null
+            if ($LASTEXITCODE -eq 0) { throw "タグ $tag は既にあります。別のバージョン番号を指定してください" }
+            # タグは下書きを公開したときに、いまビルドしたコミットに付く
+            gh release create $tag @files --draft --title $tag --generate-notes --target $env:GITHUB_SHA
+          } else {
+            gh release create $tag @files --draft --title $tag --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Release への登録に失敗しました (終了コード $LASTEXITCODE)" }
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases"
+          Write-Host "登録しました: $tag ($url)"
+          "`nRelease: [$tag]($url)" >> $env:GITHUB_STEP_SUMMARY

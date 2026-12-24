@@ -5,4 +5,7 @@
 *.iss text eol=crlf
 *.manifest text eol=crlf
 *.ico binary
+# 署名のスクリプトは各アプリで共通。お手本と 1 バイトも変えずに置くため、改行も変換しない
+.github/scripts/sign-files.ps1 -text
+.github/scripts/signing-setup.ps1 -text
 *.png binary
